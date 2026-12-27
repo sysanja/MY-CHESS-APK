@@ -28,14 +28,14 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Install dependencies
+      - name: Install Flet
         run: |
           pip install --upgrade pip
-          pip install flet chess paho-mqtt
+          pip install flet
 
       - name: Build APK
         run: |
-          flet build apk --project "ChessPro" --org "com.sysanja.chess" --include-packages chess paho-mqtt --yes
+          flet build apk --project "ChessPro" --org "com.sysanja.chess" --yes
         env:
           PYTHONIOENCODING: utf-8
 
