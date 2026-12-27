@@ -1,0 +1,9 @@
+[project]
+name = "chesspro"
+version = "1.0.0"
+description = "Chess Pro Mobile"
+dependencies = [
+    "flet",
+    "chess",
+    "paho-mqtt",
+]
