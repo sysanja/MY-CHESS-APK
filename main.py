@@ -431,7 +431,6 @@ def main(page: ft.Page):
 
         btns = [ft.Button("Разбор с тренером", bgcolor="#2D7DA5", color="#FFFFFF", on_click=start_review)]
         if state["mode"] != "ONLINE":
-        if state["mode"] != "ONLINE":
             btns.append(ft.Button("Ещё раз", bgcolor="#81B64C", color="#FFFFFF", on_click=start_game))
 
         overlay_box.visible = True
