@@ -452,7 +452,7 @@ def main(page: ft.Page):
                 ],
             ),
         )
- def start_review(e):
+    def start_review(e):
         if not state["reviews"]:
             return
         state["review_mode"] = True
