@@ -9,13 +9,13 @@ import ssl
 import math
 import urllib.request
 import paho.mqtt.client as mqtt
-from bot import get_best_bot_move, classify_move, format_eval_text
+from bot import get_best_bot_move, classify_move, format_eval_text, get_bot_phrase
 from mobile_graphics import THEMES, THEME_NAMES, get_piece_svg_b64
 
 BROKER = "broker.emqx.io"
-TIME_OPTIONS = [0, 1, 3, 5, 10]
+TIME_OPTIONS = (0, 1, 3, 5, 10)
 VALS = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 def piece_img(sym, size):
     return ft.Image(
@@ -30,7 +30,7 @@ def main(page: ft.Page):
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
     page.window.width = 415
-    page.window.height = 760
+    page.window.height = 780
     page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
     page.vertical_alignment = ft.MainAxisAlignment.CENTER
 
@@ -68,15 +68,18 @@ def main(page: ft.Page):
         "theme": "Chess.com",
         "active_cheats": set(),
         "player_color": chess.WHITE,
+        "board_flipped": False,
         "selected_sq": None,
-        "valid_moves": [],
+        "valid_moves": list(),
         "last_move": None,
         "hint_move": None,
         "promo_move": None,
-        "reviews": [],
+        "reviews": list(),
         "review_mode": False,
         "review_step": 0,
         "eval_white": 0,
+        "good_streak": 0,
+        "bot_say": "",
         "room_code": str(random.randint(10000, 99999)),
         "online_role": "HOST",
         "my_id": str(uuid.uuid4())[:8],
@@ -89,9 +92,8 @@ def main(page: ft.Page):
         "running": False,
     }
 
-    grid_cells = []
+    grid_cells = list()
     cell_cache = {}
-
     def get_themes_dict():
         d = dict(THEMES)
         if "VIP" in state["active_cheats"]:
@@ -101,7 +103,6 @@ def main(page: ft.Page):
     err_txt = ft.Text("", color="#F55F5F", size=12, weight=ft.FontWeight.BOLD)
     cheat_status = ft.Text("", color="#91D75F", size=12)
 
-    # --- ЭЛЕМЕНТЫ ГЛАВНОГО МЕНЮ (С ПЕРЕКЛЮЧЕНИЕМ ВКЛАДОК) ---
     tab_seg = ft.SegmentedButton(
         selected={"PLAY"},
         segments=[
@@ -184,16 +185,11 @@ def main(page: ft.Page):
             state["theme"] = t_name
         l_c, d_c, _ = themes[t_name]
         theme_title_txt.value = t_name
-        demo = ["K", "q", "N", "b"]
-        cells = []
-        for i in range(4):
-            cells.append(
-                ft.Container(
-                    width=44, height=44, bgcolor=l_c if i % 2 == 0 else d_c,
-                    alignment=ft.Alignment(0, 0), content=piece_img(demo[i], 36),
-                )
-            )
-        theme_preview_row.controls = cells
+        demo = ("K", "q", "N", "b")
+        theme_preview_row.controls = [
+            ft.Container(width=44, height=44, bgcolor=l_c if i % 2 == 0 else d_c, alignment=ft.Alignment(0, 0), content=piece_img(demo[i], 36))
+            for i in range(4)
+        ]
 
     def step_theme_menu(delta):
         keys = list(get_themes_dict().keys())
@@ -203,7 +199,7 @@ def main(page: ft.Page):
         page.update()
 
     def get_summary_text():
-        t_val = int(list(time_seg.selected)[0])
+        t_val = int(next(iter(time_seg.selected)))
         t_str = "Без лимита" if t_val == 0 else f"{t_val} мин"
         return f"⏱ {t_str}   •   🎨 {state['theme']}"
 
@@ -215,7 +211,6 @@ def main(page: ft.Page):
 
     time_seg.on_change = on_time_change
     rebuild_theme_preview()
-
     cheat_tf = ft.TextField(
         hint_text="СЕКРЕТНЫЙ КОД...", width=185, height=42, text_size=13,
         text_align=ft.TextAlign.CENTER, content_padding=4, bgcolor="#2A2825",
@@ -237,6 +232,7 @@ def main(page: ft.Page):
         else:
             cheat_status.value = "Доступные коды: QUEEN, KNIGHT, VIP"
         page.update()
+
     tab_play_view = ft.Column(
         horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10,
         controls=[
@@ -273,14 +269,14 @@ def main(page: ft.Page):
     )
 
     def on_tab_change(e):
-        t = list(tab_seg.selected)[0]
+        t = next(iter(tab_seg.selected))
         tab_play_view.visible = (t == "PLAY")
         tab_style_view.visible = (t == "STYLE")
         tab_secrets_view.visible = (t == "SECRETS")
         page.update()
 
     def on_mode_change(e):
-        m = list(mode_seg.selected)[0]
+        m = next(iter(mode_seg.selected))
         state["mode"] = m
         bot_settings_box.visible = (m == "BOT")
         online_box.visible = (m == "ONLINE")
@@ -290,9 +286,9 @@ def main(page: ft.Page):
     tab_seg.on_change = on_tab_change
     mode_seg.on_change = on_mode_change
 
-    # --- ЭЛЕМЕНТЫ ИГРОВОГО ЭКРАНА ---
     top_badge = ft.Text("Ход #1", size=12, color="#C3C0BA", weight=ft.FontWeight.BOLD)
     top_name_txt = ft.Text("Бот", size=13, weight=ft.FontWeight.BOLD, color="#F5F5F5")
+    bot_speech_txt = ft.Text("", size=11, italic=True, color="#A8D08D")
     top_cap_row = ft.Row(spacing=1)
     top_clk_txt = ft.Text("05:00", size=15, weight=ft.FontWeight.BOLD, color="#FFFFFF")
     top_clk_box = ft.Container(width=76, height=32, bgcolor="#2C2A27", border_radius=6, alignment=ft.Alignment(0, 0), content=top_clk_txt, animate=ft.Animation(200))
@@ -302,8 +298,7 @@ def main(page: ft.Page):
     bot_clk_txt = ft.Text("05:00", size=15, weight=ft.FontWeight.BOLD, color="#FFFFFF")
     bot_clk_box = ft.Container(width=76, height=32, bgcolor="#81B64C", border_radius=6, alignment=ft.Alignment(0, 0), content=bot_clk_txt, animate=ft.Animation(200))
 
-    # Горизонтальная шкала оценки позиции и лента ходов (листается пальцем!)
-    eval_fill_w = ft.Container(bgcolor="#F2F0EB", width=180, height=14, animate=ft.Animation(250, ft.AnimationCurve.EASE_OUT))
+    eval_fill_w = ft.Container(bgcolor="#F2F0EB", width=160, height=14, animate=ft.Animation(250, ft.AnimationCurve.EASE_OUT))
     eval_lbl_txt = ft.Text("0.0", size=10, weight=ft.FontWeight.BOLD, color="#BDB9B2")
     moves_strip = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=4, height=28)
 
@@ -331,7 +326,7 @@ def main(page: ft.Page):
 
     def get_captured(b):
         start = {chess.PAWN: 8, chess.KNIGHT: 2, chess.BISHOP: 2, chess.ROOK: 2, chess.QUEEN: 1}
-        w_lost, b_lost, ws, bs = [], [], 0, 0
+        w_lost, b_lost, ws, bs = list(), list(), 0, 0
         for pt, cnt in start.items():
             wc, bc = len(b.pieces(pt, chess.WHITE)), len(b.pieces(pt, chess.BLACK))
             ws += wc * VALS[pt]
@@ -339,9 +334,8 @@ def main(page: ft.Page):
             w_lost.extend([chess.Piece(pt, chess.WHITE).symbol()] * max(0, cnt - wc))
             b_lost.extend([chess.Piece(pt, chess.BLACK).symbol()] * max(0, cnt - bc))
         return w_lost, b_lost, ws - bs
-
     def update_clocks_only():
-        is_w = (state["player_color"] == chess.WHITE)
+        is_w = not state["board_flipped"]
         fmt = lambda s: "∞" if state["time_mins"] == 0 else f"{int(s)//60:02d}:{int(s)%60:02d}"
         top_clk_txt.value = fmt(state["b_time"] if is_w else state["w_time"])
         bot_clk_txt.value = fmt(state["w_time"] if is_w else state["b_time"])
@@ -355,7 +349,7 @@ def main(page: ft.Page):
             page.update()
 
     def update_moves_strip():
-        pills = []
+        pills = list()
         for idx, rev in enumerate(state["reviews"]):
             is_sel = (idx == state["review_step"]) and (state["review_mode"] or idx == len(state["reviews"]) - 1)
             prefix = f"{rev['num']}." if rev["color"] == chess.WHITE else ""
@@ -380,14 +374,13 @@ def main(page: ft.Page):
     def update_bars():
         active_rev = state["reviews"][state["review_step"]] if (state["review_mode"] and state["reviews"]) else (state["reviews"][-1] if state["reviews"] else None)
         b = chess.Board(active_rev["fen"]) if (state["review_mode"] and active_rev) else state["board"]
-        is_w = (state["player_color"] == chess.WHITE)
+        is_w = not state["board_flipped"]
         w_lost, b_lost, diff = get_captured(b)
 
         ev = active_rev["eval_white"] if active_rev else 0
         clamped = max(-900, min(900, ev))
         ratio = max(0.06, min(0.94, 1.0 / (1.0 + math.exp(-clamped / 260.0))))
-        total_w = 320
-        eval_fill_w.width = int(total_w * ratio)
+        eval_fill_w.width = int(320 * ratio)
         eval_lbl_txt.value = format_eval_text(ev)
 
         top_cap = w_lost if is_w else b_lost
@@ -395,14 +388,24 @@ def main(page: ft.Page):
         top_adv = -diff if is_w else diff
         bot_adv = diff if is_w else -diff
 
-        top_cap_row.controls = [piece_img(s, 14) for s in top_cap[:12]] + ([ft.Text(f"+{top_adv}", size=11, color="#B4B2AC")] if top_adv > 0 else [])
-        bot_cap_row.controls = [piece_img(s, 14) for s in bot_cap[:12]] + ([ft.Text(f"+{bot_adv}", size=11, color="#B4B2AC")] if bot_adv > 0 else [])
+        top_cap_row.controls = [piece_img(s, 14) for s in top_cap[:12]] + ([ft.Text(f"+{top_adv}", size=11, color="#B4B2AC")] if top_adv > 0 else list())
+        bot_cap_row.controls = [piece_img(s, 14) for s in bot_cap[:12]] + ([ft.Text(f"+{bot_adv}", size=11, color="#B4B2AC")] if bot_adv > 0 else list())
         update_clocks_only()
 
-        top_turn = (b.turn != state["player_color"]) and not state["review_mode"] and not state["waiting"]
-        bot_turn = (b.turn == state["player_color"]) and not state["review_mode"] and not state["waiting"]
+        top_color = chess.BLACK if is_w else chess.WHITE
+        bot_color = chess.WHITE if is_w else chess.BLACK
+        top_turn = (b.turn == top_color) and not state["review_mode"] and not state["waiting"]
+        bot_turn = (b.turn == bot_color) and not state["review_mode"] and not state["waiting"]
         top_clk_box.bgcolor = "#81B64C" if top_turn else "#2C2A27"
         bot_clk_box.bgcolor = "#81B64C" if bot_turn else "#2C2A27"
+
+        if state["mode"] == "BOT":
+            levels = ("Новичок", "Любитель", "Мастер")
+            base_b = f"Бот ({levels[state['bot_level']]})"
+            top_name_txt.value = f"{base_b} • думает..." if state["bot_thinking"] else base_b
+            bot_speech_txt.value = f"💬 «{state['bot_say']}»" if state["bot_say"] else ""
+        else:
+            bot_speech_txt.value = ""
 
         if state["waiting"]:
             top_badge.value = f"Комната #{state['room_code']}..."
@@ -414,17 +417,19 @@ def main(page: ft.Page):
 
     def show_end_card(title, sub, is_mate):
         w_acc, b_acc = calc_acc(chess.WHITE), calc_acc(chess.BLACK)
-        tags = [("!!", "Блестяще"), ("★", "Лучший"), ("✓", "Хорошо"), ("?!", "Неточн."), ("?", "Ошибка"), ("??", "Зевок")]
-        stats_rows = []
+        tags = (("!!", "Блестяще"), ("★", "Лучший"), ("✓", "Хорошо"), ("?!", "Неточн."), ("?", "Ошибка"), ("??", "Зевок"))
+        stats_rows = list()
         for i in range(0, 6, 2):
-            c1 = sum(1 for r in state["reviews"] if r["tag"] == tags[i][0])
-            c2 = sum(1 for r in state["reviews"] if r["tag"] == tags[i+1][0])
+            t1, l1 = tags[i]
+            t2, l2 = tags[i + 1]
+            c1 = sum(1 for r in state["reviews"] if r["tag"] == t1)
+            c2 = sum(1 for r in state["reviews"] if r["tag"] == t2)
             stats_rows.append(
                 ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_AROUND,
                     controls=[
-                        ft.Text(f"{tags[i][0]} {tags[i][1]}: {c1}", size=12, color="#E6E6E6"),
-                        ft.Text(f"{tags[i+1][0]} {tags[i+1][1]}: {c2}", size=12, color="#E6E6E6"),
+                        ft.Text(f"{t1} {l1}: {c1}", size=12, color="#E6E6E6"),
+                        ft.Text(f"{t2} {l2}: {c2}", size=12, color="#E6E6E6"),
                     ],
                 )
             )
@@ -435,14 +440,10 @@ def main(page: ft.Page):
 
         overlay_box.visible = True
         overlay_box.content = ft.Container(
-            bgcolor="#24221F",
-            border=ft.Border.all(2, "#EB4141" if is_mate else "#81B64C"),
-            border_radius=14,
-            padding=14,
-            width=320,
+            bgcolor="#24221F", border=ft.Border.all(2, "#EB4141" if is_mate else "#81B64C"),
+            border_radius=14, padding=14, width=320,
             content=ft.Column(
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=8,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
                 controls=[
                     ft.Text(title, size=28, weight=ft.FontWeight.BOLD, color="#FF5555" if is_mate else "#FFDC50"),
                     ft.Text(sub, size=15, color="#F5F5F5", weight=ft.FontWeight.BOLD),
@@ -469,17 +470,55 @@ def main(page: ft.Page):
             refresh_board_fast()
             page.update()
 
+    def compute_human_delay(board_before, move, elapsed_calc):
+        num_moves = board_before.legal_moves.count()
+        is_cap = board_before.is_capture(move)
+        gives_chk = board_before.gives_check(move)
+        move_num = board_before.fullmove_number
+
+        if num_moves <= 2:
+            target = random.uniform(0.45, 0.85)
+        elif move_num <= 3:
+            target = random.uniform(0.75, 1.35)
+        elif is_cap and not gives_chk:
+            target = random.uniform(0.85, 1.55)
+        elif gives_chk or board_before.is_check():
+            target = random.uniform(1.45, 2.65)
+        else:
+            target = random.uniform(1.25, 2.85)
+        if 8 <= move_num <= 28 and random.random() < 0.25:
+            target += random.uniform(0.8, 1.4)
+        return max(0.25, target - elapsed_calc)
+
     def execute_move(move, from_net=False):
         b_before = state["board"].copy()
         mover = state["board"].turn
         san_str = b_before.san(move)
         m_num = b_before.fullmove_number
+        is_bot_move = (state["mode"] == "BOT" and mover != state["player_color"])
+        was_cap = b_before.is_capture(move)
+
         state["board"].push(move)
         state["last_move"] = move
         state["hint_move"] = None
         state["selected_sq"] = None
-        state["valid_moves"] = []
+        state["valid_moves"] = list()
         state["review_mode"] = False
+
+        if is_bot_move:
+            if state["board"].is_check():
+                state["bot_say"] = get_bot_phrase("bot_check")
+            elif was_cap:
+                state["bot_say"] = get_bot_phrase("bot_capture")
+            else:
+                bot_sign = 1 if mover == chess.WHITE else -1
+                ev_for_bot = state["eval_white"] * bot_sign
+                if ev_for_bot >= 220 and random.random() < 0.55:
+                    state["bot_say"] = get_bot_phrase("bot_winning")
+                elif ev_for_bot <= -220 and random.random() < 0.55:
+                    state["bot_say"] = get_bot_phrase("bot_losing")
+                elif random.random() < 0.45:
+                    state["bot_say"] = get_bot_phrase("normal")
 
         entry = {"move": move, "san": san_str, "num": m_num, "color": mover, "fen": state["board"].fen(), "tag": "...", "name": "Оценка...", "col": "#787878", "eval_white": state["eval_white"], "comment": "Тренер анализирует ход..."}
         state["reviews"].append(entry)
@@ -503,7 +542,21 @@ def main(page: ft.Page):
         def worker_eval():
             res = classify_move(b_before, move)
             r, g, bl = res["color"]
-            entry.update({"tag": res["tag"], "name": res["name"], "col": f"#{r:02x}{g:02x}{bl:02x}", "eval_white": res["eval_white"], "comment": res["comment"]})
+            comment = res["comment"]
+
+            if not is_bot_move:
+                if res["tag"] in ("!!", "★", "✓"):
+                    state["good_streak"] += 1
+                    if state["good_streak"] >= 3:
+                        comment += f" 🔥 Серия: {state['good_streak']} точных хода подряд!"
+                    if state["mode"] == "BOT" and res["tag"] in ("!!", "★") and random.random() < 0.5:
+                        state["bot_say"] = get_bot_phrase("player_good")
+                else:
+                    state["good_streak"] = 0
+                    if state["mode"] == "BOT" and res["tag"] in ("?", "??") and random.random() < 0.7:
+                        state["bot_say"] = get_bot_phrase("player_blunder")
+
+            entry.update({"tag": res["tag"], "name": res["name"], "col": f"#{r:02x}{g:02x}{bl:02x}", "eval_white": res["eval_white"], "comment": comment})
             state["eval_white"] = res["eval_white"]
             if state["running"] or state["review_mode"]:
                 refresh_board_fast()
@@ -513,9 +566,15 @@ def main(page: ft.Page):
 
         if state["mode"] == "BOT" and b.turn != state["player_color"] and not b.is_game_over():
             state["bot_thinking"] = True
+            update_bars()
+            page.update()
             def bot_job():
-                time.sleep(0.16)
-                bm = get_best_bot_move(b.copy(), state["bot_level"])
+                t0 = time.time()
+                b_copy = b.copy()
+                bm = get_best_bot_move(b_copy, state["bot_level"])
+                elapsed = time.time() - t0
+                if bm:
+                    time.sleep(compute_human_delay(b_copy, bm, elapsed))
                 state["bot_thinking"] = False
                 if bm and state["running"]:
                     execute_move(bm, from_net=True)
@@ -539,8 +598,8 @@ def main(page: ft.Page):
             if m.to_square == sq:
                 if m.promotion:
                     state["promo_move"] = m
-                    syms = ['Q', 'R', 'B', 'N'] if b.turn == chess.WHITE else ['q', 'r', 'b', 'n']
-                    pts = [chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT]
+                    syms = ('Q', 'R', 'B', 'N') if b.turn == chess.WHITE else ('q', 'r', 'b', 'n')
+                    pts = (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT)
                     overlay_box.visible = True
                     overlay_box.content = ft.Container(
                         bgcolor="#201E1C", border=ft.Border.all(2, "#81B64C"), border_radius=12, padding=10,
@@ -560,7 +619,7 @@ def main(page: ft.Page):
             state["valid_moves"] = [m for m in b.legal_moves if m.from_square == sq and (m.promotion is None or m.promotion == chess.QUEEN)]
         else:
             state["selected_sq"] = None
-            state["valid_moves"] = []
+            state["valid_moves"] = list()
         refresh_board_fast()
         page.update()
 
@@ -569,9 +628,9 @@ def main(page: ft.Page):
         cell_cache.clear()
         w_avail = (page.width if page.width else 415) - 20
         sq_sz = max(38, min(52, w_avail // 8))
-        rows = []
+        rows = list()
         for idx in range(64):
-            stack = ft.Stack([])
+            stack = ft.Stack(list())
             cell = ft.Container(
                 width=sq_sz, height=sq_sz, content=stack,
                 animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
@@ -592,7 +651,7 @@ def main(page: ft.Page):
 
         themes = get_themes_dict()
         light_c, dark_c, high_c = themes[state["theme"]]
-        is_w = (state["player_color"] == chess.WHITE)
+        is_w = not state["board_flipped"]
         valid_targets = {m.to_square: b.is_castling(m) for m in state["valid_moves"]} if not state["review_mode"] else {}
         last_sqs = {disp_move.from_square, disp_move.to_square} if disp_move else set()
         hint_sqs = {state["hint_move"].from_square, state["hint_move"].to_square} if (state["hint_move"] and not state["review_mode"]) else set()
@@ -620,13 +679,12 @@ def main(page: ft.Page):
             badge_info = (active_rev["tag"], active_rev["col"]) if (active_rev and disp_move and disp_move.to_square == sq) else None
             is_sel_sq = (sq == state["selected_sq"] and not state["review_mode"])
 
-            # Кэш клетки: пропускаем перерисовку, если клетка не изменилась
             c_key = (sq, bg, p_sym, v_flag, badge_info, is_sel_sq, sq_sz)
             if cell_cache.get(idx) == c_key:
                 continue
             cell_cache[idx] = c_key
 
-            items = []
+            items = list()
             if c_idx == 0:
                 items.append(ft.Container(alignment=ft.Alignment(-0.88, -0.88), content=ft.Text(ranks[r_idx], size=9, weight=ft.FontWeight.BOLD, color=tc)))
             if r_idx == 7:
@@ -646,13 +704,14 @@ def main(page: ft.Page):
                     items.append(ft.Container(alignment=ft.Alignment(0, 0), content=ft.Container(width=11, height=11, bgcolor="#45000000", border_radius=6)))
 
             if badge_info:
+                b_tag, b_col = badge_info
                 items.append(
                     ft.Container(
                         alignment=ft.Alignment(0.95, -0.95),
                         content=ft.Container(
-                            width=17, height=17, bgcolor=badge_info[1], border_radius=9,
+                            width=17, height=17, bgcolor=b_col, border_radius=9,
                             border=ft.Border.all(1.5, "#191816"), alignment=ft.Alignment(0, 0),
-                            content=ft.Text(badge_info[0], size=8, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+                            content=ft.Text(b_tag, size=8, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
                         ),
                     )
                 )
@@ -661,12 +720,11 @@ def main(page: ft.Page):
             cell.on_click = lambda e, s=sq: on_sq_click(s)
             stack.controls = items
 
-        # Карточка тренера всегда видна после первого хода (удобно следить в реальном времени)
         if active_rev:
             sq_sz = grid_cells[0][2]
             coach_box.visible = True
             coach_box.content = ft.Container(
-                                bgcolor="#262421", border=ft.Border.all(1.5, active_rev["col"]), border_radius=12, padding=10, width=sq_sz * 8,
+                bgcolor="#262421", border=ft.Border.all(1.5, active_rev["col"]), border_radius=12, padding=10, width=sq_sz * 8,
                 content=ft.Column(
                     spacing=5,
                     controls=[
@@ -701,6 +759,12 @@ def main(page: ft.Page):
                 page.update()
         threading.Thread(target=w, daemon=True).start()
 
+    def flip_board_view(e):
+        state["board_flipped"] = not state["board_flipped"]
+        cell_cache.clear()
+        refresh_board_fast()
+        page.update()
+
     def switch_theme(e):
         keys = list(get_themes_dict().keys())
         state["theme"] = keys[(keys.index(state["theme"]) + 1) % len(keys)]
@@ -708,23 +772,18 @@ def main(page: ft.Page):
         page.update()
 
     def connect_online():
-        try:
-            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        except Exception:
-            client = mqtt.Client()
+        try: client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        except Exception: client = mqtt.Client()
 
         def on_connect(c, u, f, rc, *a):
             c.subscribe(state["topic"])
-            if state["online_role"] == "JOIN":
-                send_net("JOIN_REQ")
+            if state["online_role"] == "JOIN": send_net("JOIN_REQ")
 
         def on_message(c, u, msg):
             raw = msg.payload.decode("utf-8")
-            if ":" not in raw:
-                return
+            if ":" not in raw: return
             sender, cnt = raw.split(":", 1)
-            if sender == state["my_id"]:
-                return
+            if sender == state["my_id"]: return
             if cnt == "JOIN_REQ" and state["online_role"] == "HOST" and state["waiting"]:
                 send_net(f"START_SYNC:{state['time_mins']}")
                 state["waiting"] = False
@@ -745,10 +804,8 @@ def main(page: ft.Page):
             else:
                 try:
                     m = chess.Move.from_uci(cnt)
-                    if m in state["board"].legal_moves:
-                        execute_move(m, from_net=True)
-                except Exception:
-                    pass
+                    if m in state["board"].legal_moves: execute_move(m, from_net=True)
+                except Exception: pass
 
         client.on_connect, client.on_message = on_connect, on_message
         try:
@@ -785,45 +842,47 @@ def main(page: ft.Page):
                 page.update()
                 return
             state["room_code"] = code
-            state["online_role"] = list(role_seg.selected)[0]
+            state["online_role"] = next(iter(role_seg.selected))
             state["player_color"] = chess.WHITE if state["online_role"] == "HOST" else chess.BLACK
             state["topic"] = f"pychess_by_room_{code}"
             state["waiting"] = True
         elif state["mode"] == "BOT":
-            side = list(bot_side_seg.selected)[0]
+            side = next(iter(bot_side_seg.selected))
             state["player_color"] = chess.BLACK if side == "BLACK" else (random.choice([chess.WHITE, chess.BLACK]) if side == "RANDOM" else chess.WHITE)
             state["waiting"] = False
         else:
             state["player_color"] = chess.WHITE
             state["waiting"] = False
 
+        state["board_flipped"] = (state["player_color"] == chess.BLACK)
         err_txt.value = ""
         state["board"] = chess.Board()
         if state["mode"] != "ONLINE":
             p_rng = range(8, 16) if state["player_color"] == chess.WHITE else range(48, 56)
             if "QUEEN" in state["active_cheats"]:
-                for sq in p_rng:
-                    state["board"].set_piece_at(sq, chess.Piece(chess.QUEEN, state["player_color"]))
+                for sq in p_rng: state["board"].set_piece_at(sq, chess.Piece(chess.QUEEN, state["player_color"]))
             elif "KNIGHT" in state["active_cheats"]:
-                for sq in p_rng:
-                    state["board"].set_piece_at(sq, chess.Piece(chess.KNIGHT, state["player_color"]))
+                for sq in p_rng: state["board"].set_piece_at(sq, chess.Piece(chess.KNIGHT, state["player_color"]))
 
-        state["bot_level"] = int(list(bot_seg.selected)[0])
-        state["time_mins"] = int(list(time_seg.selected)[0])
+        state["bot_level"] = int(next(iter(bot_seg.selected)))
+        state["time_mins"] = int(next(iter(time_seg.selected)))
         state["w_time"] = state["b_time"] = float(state["time_mins"] * 60)
         state["selected_sq"] = None
-        state["valid_moves"] = []
+        state["valid_moves"] = list()
         state["last_move"] = None
         state["hint_move"] = None
         state["promo_move"] = None
-        state["reviews"] = []
+        state["reviews"] = list()
         state["review_mode"] = False
         state["eval_white"] = 0
+        state["good_streak"] = 0
+        state["bot_say"] = get_bot_phrase("start") if state["mode"] == "BOT" else ""
         state["running"] = True
         overlay_box.visible = False
 
         is_w = (state["player_color"] == chess.WHITE)
-        top_name_txt.value = ("Бот (" + ["Новичок", "Любитель", "Мастер"][state["bot_level"]] + ")") if state["mode"] == "BOT" else ("Соперник" if state["mode"] == "ONLINE" else "Чёрные")
+        levels = ("Новичок", "Любитель", "Мастер")
+        top_name_txt.value = f"Бот ({levels[state['bot_level']]})" if state["mode"] == "BOT" else ("Соперник" if state["mode"] == "ONLINE" else "Чёрные")
         bot_name_txt.value = "Вы (Белые)" if is_w else ("Вы (Чёрные)" if state["mode"] in ("ONLINE", "BOT") else "Белые")
 
         build_board_grid()
@@ -837,9 +896,15 @@ def main(page: ft.Page):
             threading.Thread(target=connect_online, daemon=True).start()
         elif state["mode"] == "BOT" and state["player_color"] == chess.BLACK:
             state["bot_thinking"] = True
+            update_bars()
+            page.update()
             def first_bot_move():
-                time.sleep(0.25)
-                bm = get_best_bot_move(state["board"].copy(), state["bot_level"])
+                t0 = time.time()
+                b_copy = state["board"].copy()
+                bm = get_best_bot_move(b_copy, state["bot_level"])
+                elapsed = time.time() - t0
+                if bm:
+                    time.sleep(compute_human_delay(b_copy, bm, elapsed))
                 state["bot_thinking"] = False
                 if bm and state["running"]:
                     execute_move(bm, from_net=True)
@@ -877,22 +942,23 @@ def main(page: ft.Page):
     )
 
     game_screen = ft.Column(
-        visible=False, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5,
+        visible=False, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4,
         controls=[
             ft.Container(
-                bgcolor="#181715", padding=6,
+                bgcolor="#181715", padding=5,
                 content=ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
                         ft.Row([
                             ft.Button("Доска", bgcolor="#32302D", color="#FFFFFF", height=30, on_click=switch_theme),
+                            ft.IconButton(ft.Icons.FLIP_CAMERA_ANDROID, icon_size=18, tooltip="Перевернуть", on_click=flip_board_view),
                             ft.Button("Подсказка", bgcolor="#375F91", color="#FFFFFF", height=30, on_click=request_hint),
-                        ], spacing=4),
+                        ], spacing=2),
                         top_badge,
                         ft.Row([
-                            ft.Button("Заново", bgcolor="#32302D", color="#FFFFFF", height=30, on_click=start_game),
+                            ft.IconButton(ft.Icons.REFRESH, icon_size=18, tooltip="Заново", on_click=start_game),
                             ft.Button("Меню", bgcolor="#963737", color="#FFFFFF", height=30, on_click=to_lobby),
-                        ], spacing=4),
+                        ], spacing=2),
                     ],
                 ),
             ),
@@ -903,7 +969,7 @@ def main(page: ft.Page):
                 content=ft.Row(
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
-                        ft.Row([ft.Container(bgcolor="#34322E", border_radius=6, padding=2, content=piece_img("k", 26)), ft.Column([top_name_txt, top_cap_row], spacing=1)], spacing=8),
+                        ft.Row([ft.Container(bgcolor="#34322E", border_radius=6, padding=2, content=piece_img("k", 26)), ft.Column([top_name_txt, bot_speech_txt, top_cap_row], spacing=1)], spacing=8),
                         top_clk_box,
                     ],
                 ),
